@@ -103,7 +103,7 @@ The render loop is separate from data refresh. The UI can stay lively at 10 Hz w
 
 ## Configuration
 
-The default configuration is `~/.config/promptpetrol/config.json`. PromptPetrol creates missing directories, writes the file with private permissions on Unix, and preserves the last valid configuration if a reload fails.
+The default configuration is `~/.config/promptpetrol/config.json`. PromptPetrol creates missing directories, uses private permissions and requires a regular config file on Unix, and preserves the last valid configuration if a reload fails.
 
 ```json
 {
@@ -124,13 +124,14 @@ Available themes: `carbon`, `murphy`, `dracula`, `nord`, `gruvbox`, `tokyo-night
 PromptPetrol resolves the Claude OAuth token from:
 
 1. `claude_oauth_token` in the selected config file.
-2. The macOS Keychain item named `Claude Code-credentials`.
+2. Claude Code’s private `~/.claude/.credentials.json` file, or `$CLAUDE_CONFIG_DIR/.credentials.json` when set.
+3. The macOS Keychain item named `Claude Code-credentials`.
 
-The token is sent as a Bearer credential only to `https://api.anthropic.com/api/oauth/usage`. On non-macOS systems, configure the token explicitly.
+The token is sent as a Bearer credential only to `https://api.anthropic.com/api/oauth/usage`.
 
 ### Codex
 
-PromptPetrol recursively reads `.jsonl` files from `~/.codex/sessions`, or from `codex_import.sessions_dir` when configured. It uses the latest `token_count` events for rate limits and context-window data, reparsing only files whose length or modification time changed.
+PromptPetrol recursively reads `.jsonl` files from `~/.codex/sessions` by default. It honors `CODEX_HOME` and gives `codex_import.sessions_dir` precedence. It uses standard Codex quota snapshots for the rate-limit gauges and the latest usage-bearing session for context-window data, reparsing only files whose length or modification time changed.
 
 ## Release-minded Rust project
 
@@ -154,7 +155,7 @@ PROMPTPETROL_PREVIEW_DIR=/tmp/promptpetrol-previews \
 
 - **No Codex gauges:** verify the sessions directory contains readable `.jsonl` files with `token_count` events.
 - **Stale Codex gauges:** press `r`; discovery may be in its idle backoff window.
-- **No Claude gauges:** configure `claude_oauth_token` or confirm the macOS Keychain credential.
+- **No Claude gauges:** sign in to Claude Code. If you configured `claude_oauth_token` manually, confirm it is current.
 - **`CONFIG FAULT`:** validate the selected JSON file, then press `r`.
 - **`DEGRADED`:** read the source diagnostics in the footer and fix the reported path, credential, or network issue.
 - **Broken layout:** enlarge the terminal. Very small terminals show an enlargement prompt.

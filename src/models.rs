@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 /// Persistent configuration loaded from `config.json`. Unknown fields are
 /// ignored, so older configs (which carried `api_keys`/`pricing`) still load.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct AppConfig {
     #[serde(default)]
     pub(crate) theme: Theme,
@@ -134,7 +134,7 @@ pub(crate) fn load_or_bootstrap_config(path: &Path) -> Result<AppConfig> {
 }
 
 fn load_config(path: &Path) -> Result<AppConfig> {
-    match File::open(path) {
+    match open_regular_file(path) {
         Ok(file) => return read_private_config(file),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
@@ -151,7 +151,7 @@ fn load_config(path: &Path) -> Result<AppConfig> {
     match write_private_config(path, &serde_json::to_string_pretty(&seeded)?) {
         Ok(()) => Ok(seeded),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            read_private_config(File::open(path)?)
+            read_private_config(open_regular_file(path)?)
         }
         Err(error) => Err(error.into()),
     }
@@ -186,15 +186,31 @@ fn set_private_directory_permissions(_path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn read_private_config(file: File) -> Result<AppConfig> {
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(eyre!("config path is not a regular file"));
+// Reject symlink and FIFO substitutions at the final path component on Unix.
+pub(crate) fn open_regular_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+fn read_private_config(file: File) -> Result<AppConfig> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = metadata.permissions().mode() & 0o777;
+        let mode = file.metadata()?.permissions().mode() & 0o777;
         if mode != 0o600 {
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
@@ -296,6 +312,28 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+        fs::remove_dir_all(root).expect("remove test directory");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_symlink_does_not_change_target_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = temp_path("config-symlink");
+        let target = root.join("target.json");
+        let path = root.join("config.json");
+        fs::create_dir_all(&root).expect("create test directory");
+        fs::write(&target, "{}").expect("seed target");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).expect("set permissions");
+        symlink(&target, &path).expect("create symlink");
+
+        assert!(load_or_bootstrap_config(&path).is_err());
+        let mode = fs::metadata(target)
+            .expect("target metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o644);
         fs::remove_dir_all(root).expect("remove test directory");
     }
 

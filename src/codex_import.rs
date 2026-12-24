@@ -7,12 +7,13 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde::Deserialize;
 
-use crate::models::AppConfig;
+use crate::models::{AppConfig, open_regular_file};
 
 const MIN_DISCOVERY_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_DISCOVERY_INTERVAL: Duration = Duration::from_secs(120);
 const DISCOVERY_BACKOFF_STEP: Duration = Duration::from_secs(10);
 const PREFIX_FINGERPRINT_BYTES: usize = 256;
+const MAX_RECORD_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 struct CachedCodexSession {
@@ -27,7 +28,6 @@ struct CachedCodexSession {
     timestamp: String,
     input_tokens: u64,
     output_tokens: u64,
-    cached_input_tokens: u64,
     context_window: u64,
     has_token_usage: bool,
     limits: Option<CodexRateLimits>,
@@ -51,7 +51,6 @@ pub(crate) struct CodexImportDiagnostics {
     pub(crate) last_attempt_at: Option<SystemTime>,
     pub(crate) last_success_at: Option<SystemTime>,
     pub(crate) last_duration: Option<Duration>,
-    pub(crate) consecutive_failures: u32,
     pub(crate) discovery_interval: Duration,
     pub(crate) discovery_error: Option<String>,
 }
@@ -67,7 +66,6 @@ impl Default for CodexImportDiagnostics {
             last_attempt_at: None,
             last_success_at: None,
             last_duration: None,
-            consecutive_failures: 0,
             discovery_interval: MIN_DISCOVERY_INTERVAL,
             discovery_error: None,
         }
@@ -94,7 +92,6 @@ struct CodexSessionData {
     timestamp: String,
     input_tokens: u64,
     output_tokens: u64,
-    cached_input_tokens: u64,
     context_window: u64,
     has_token_usage: bool,
     limits: Option<CodexRateLimits>,
@@ -139,13 +136,12 @@ struct CodexTotalTokenUsage {
     #[serde(default)]
     output_tokens: u64,
     #[serde(default)]
-    cached_input_tokens: u64,
-    #[serde(default)]
     total_tokens: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
 struct CodexEventRateLimits {
+    limit_id: Option<String>,
     #[serde(default)]
     primary: Option<CodexRawRateLimit>,
     #[serde(default)]
@@ -220,35 +216,16 @@ impl CodexImportCache {
 impl CodexImportCache {
     /// Test helper: seed a single session so `codex_session_snapshot` reports a
     /// context window, without touching the filesystem.
-    pub(crate) fn with_test_context(input: u64, cached: u64, output: u64, window: u64) -> Self {
-        let mut cache = Self::default();
-        cache.sessions.insert(
-            PathBuf::from("test-session.jsonl"),
-            CachedCodexSession {
-                modified: SystemTime::now(),
-                file_len: 0,
-                parsed_len: 0,
-                file_identity: None,
-                prefix_fingerprint: 0,
-                boundary_fingerprint: 0,
-                session_timestamp: Some("2026-06-18T00:00:00Z".to_string()),
-                latest_event_timestamp: None,
-                timestamp: "2026-06-18T00:00:00Z".to_string(),
-                input_tokens: input,
-                output_tokens: output,
-                cached_input_tokens: cached,
-                context_window: window,
-                has_token_usage: true,
-                limits: None,
-            },
-        );
-        cache.latest_session = Some(CodexSessionSnapshot {
-            latest_input: input,
-            latest_output: output,
-            latest_context_window: window,
-            latest_timestamp: Some("2026-06-18T00:00:00Z".to_string()),
-        });
-        cache
+    pub(crate) fn with_test_context(input: u64, output: u64, window: u64) -> Self {
+        Self {
+            latest_session: Some(CodexSessionSnapshot {
+                latest_input: input,
+                latest_output: output,
+                latest_context_window: window,
+                latest_timestamp: Some("2026-06-18T00:00:00Z".to_string()),
+            }),
+            ..Self::default()
+        }
     }
 }
 
@@ -266,7 +243,6 @@ pub(crate) fn merge_codex_usage(config: &AppConfig, cache: &mut CodexImportCache
         cache.source_dir = Some(sessions_dir.clone());
     }
     let previous_success_at = cache.diagnostics.last_success_at;
-    let previous_failures = cache.diagnostics.consecutive_failures;
     let mut changes_detected = false;
     let mut discovery_ran = false;
     let mut discovery_error = cache.diagnostics.discovery_error.clone();
@@ -375,11 +351,6 @@ pub(crate) fn merge_codex_usage(config: &AppConfig, cache: &mut CodexImportCache
             previous_success_at
         },
         last_duration: Some(started.elapsed()),
-        consecutive_failures: if discovery_error.is_none() {
-            0
-        } else {
-            previous_failures.saturating_add(1)
-        },
         discovery_interval: cache.session_discovery_interval,
         discovery_error,
     };
@@ -437,9 +408,14 @@ fn codex_sessions_dir(config: &AppConfig) -> PathBuf {
         return PathBuf::from(path);
     }
 
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".codex")
+    std::env::var_os("CODEX_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".codex")
+        })
         .join("sessions")
 }
 
@@ -495,11 +471,11 @@ fn parse_codex_session_file(
     file_identity: Option<FileIdentity>,
     cached: Option<&CachedCodexSession>,
 ) -> ParsedSessionFile {
-    let file = match File::open(path) {
+    let mut file = match open_regular_file(path) {
         Ok(file) => file,
         Err(_) => return ParsedSessionFile::Unreadable,
     };
-    let prefix_fingerprint = file_prefix_fingerprint(path).unwrap_or_default();
+    let prefix_fingerprint = file_prefix_fingerprint(&mut file).unwrap_or_default();
 
     let append = cached.is_some_and(|cached| {
         file_len > cached.file_len
@@ -507,9 +483,8 @@ fn parse_codex_session_file(
             && cached.file_identity == file_identity
             && cached.prefix_fingerprint == prefix_fingerprint
             && cached.boundary_fingerprint
-                == file_boundary_fingerprint(path, cached.parsed_len).unwrap_or_default()
+                == file_boundary_fingerprint(&mut file, cached.parsed_len).unwrap_or_default()
     });
-    let mut file = file;
     let mut parser = cached
         .filter(|_| append)
         .map(CodexSessionParser::from_cached)
@@ -519,16 +494,16 @@ fn parse_codex_session_file(
     } else {
         0
     };
-    if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
+    if file.seek(SeekFrom::Start(start_offset)).is_err() {
         return ParsedSessionFile::Unreadable;
     }
 
-    match parser.parse_reader(BufReader::new(file), start_offset, false) {
+    match parser.parse_reader(BufReader::new(&mut file), start_offset, false) {
         Ok(_) => match parser.finish() {
             ParsedSessionContents::Parsed(data) => {
                 let parsed_len = data.parsed_len;
                 let boundary_fingerprint =
-                    file_boundary_fingerprint(path, parsed_len).unwrap_or_default();
+                    file_boundary_fingerprint(&mut file, parsed_len).unwrap_or_default();
                 ParsedSessionFile::Parsed(Box::new(CachedCodexSession {
                     modified,
                     file_len,
@@ -541,7 +516,6 @@ fn parse_codex_session_file(
                     timestamp: data.timestamp,
                     input_tokens: data.input_tokens,
                     output_tokens: data.output_tokens,
-                    cached_input_tokens: data.cached_input_tokens,
                     context_window: data.context_window,
                     has_token_usage: data.has_token_usage,
                     limits: data.limits,
@@ -554,20 +528,20 @@ fn parse_codex_session_file(
     }
 }
 
-fn file_prefix_fingerprint(path: &Path) -> io::Result<u64> {
-    let mut file = File::open(path)?;
+fn file_prefix_fingerprint(file: &mut File) -> io::Result<u64> {
+    file.seek(SeekFrom::Start(0))?;
     let mut prefix = [0_u8; PREFIX_FINGERPRINT_BYTES];
     let bytes_read = file.read(&mut prefix)?;
     Ok(fingerprint(&prefix[..bytes_read]))
 }
 
-fn file_boundary_fingerprint(path: &Path, committed_len: u64) -> io::Result<u64> {
-    let mut file = File::open(path)?;
+fn file_boundary_fingerprint(file: &mut File, committed_len: u64) -> io::Result<u64> {
     let start = committed_len.saturating_sub(PREFIX_FINGERPRINT_BYTES as u64);
     file.seek(SeekFrom::Start(start))?;
     let mut boundary = [0_u8; PREFIX_FINGERPRINT_BYTES];
-    let bytes_read = file.read(&mut boundary)?;
-    Ok(fingerprint(&boundary[..bytes_read]))
+    let bytes = &mut boundary[..(committed_len - start) as usize];
+    file.read_exact(bytes)?;
+    Ok(fingerprint(bytes))
 }
 
 fn fingerprint(bytes: &[u8]) -> u64 {
@@ -600,7 +574,6 @@ struct CodexSessionParser {
     latest_event_timestamp: Option<String>,
     input_tokens: u64,
     output_tokens: u64,
-    cached_input_tokens: u64,
     context_window: u64,
     has_token_usage: bool,
     latest_limits: Option<CodexRateLimits>,
@@ -615,7 +588,6 @@ impl CodexSessionParser {
             latest_event_timestamp: cached.latest_event_timestamp.clone(),
             input_tokens: cached.input_tokens,
             output_tokens: cached.output_tokens,
-            cached_input_tokens: cached.cached_input_tokens,
             context_window: cached.context_window,
             has_token_usage: cached.has_token_usage,
             latest_limits: cached.limits.clone(),
@@ -632,13 +604,34 @@ impl CodexSessionParser {
         let mut line = Vec::new();
 
         loop {
+            let record_start = committed_len;
             line.clear();
-            let bytes_read = reader.read_until(b'\n', &mut line)?;
+            let bytes_read = (&mut reader)
+                .take(MAX_RECORD_BYTES)
+                .read_until(b'\n', &mut line)?;
             if bytes_read == 0 {
                 break;
             }
 
             let complete = line.ends_with(b"\n");
+            if !complete && bytes_read as u64 == MAX_RECORD_BYTES {
+                committed_len += bytes_read as u64;
+                loop {
+                    let chunk = reader.fill_buf()?;
+                    if chunk.is_empty() {
+                        self.parsed_len = record_start;
+                        return Ok(record_start);
+                    }
+                    let newline = chunk.iter().position(|&byte| byte == b'\n');
+                    let consumed = newline.map_or(chunk.len(), |index| index + 1);
+                    reader.consume(consumed);
+                    committed_len += consumed as u64;
+                    if newline.is_some() {
+                        break;
+                    }
+                }
+                continue;
+            }
             if complete || allow_partial_line {
                 committed_len += bytes_read as u64;
                 if let Ok(text) = std::str::from_utf8(&line) {
@@ -690,20 +683,15 @@ impl CodexSessionParser {
             .payload
             .as_ref()
             .and_then(|payload| payload.timestamp.as_ref()));
-        if let Some(ts) = event_timestamp {
-            self.latest_event_timestamp = Some(ts.clone());
-        }
-
-        let primary = parsed_line
+        let limits = parsed_line
             .payload
             .as_ref()
             .and_then(|payload| payload.rate_limits.as_ref())
+            .filter(|limits| matches!(limits.limit_id.as_deref(), None | Some("codex")));
+        let primary = limits
             .and_then(|limits| limits.primary.as_ref())
             .and_then(parse_codex_rate_limit);
-        let secondary = parsed_line
-            .payload
-            .as_ref()
-            .and_then(|payload| payload.rate_limits.as_ref())
+        let secondary = limits
             .and_then(|limits| limits.secondary.as_ref())
             .and_then(parse_codex_rate_limit);
         if primary.is_some() || secondary.is_some() {
@@ -737,8 +725,10 @@ impl CodexSessionParser {
                     .total_tokens
                     .map(|total| total.saturating_sub(usage.output_tokens))
                     .unwrap_or(usage.input_tokens);
-                self.cached_input_tokens = usage.cached_input_tokens;
                 self.has_token_usage = true;
+                if let Some(ts) = event_timestamp {
+                    self.latest_event_timestamp = Some(ts.clone());
+                }
             }
             if let Some(window) = info.model_context_window {
                 self.context_window = window;
@@ -755,7 +745,11 @@ impl CodexSessionParser {
             .latest_event_timestamp
             .clone()
             .or_else(|| self.session_timestamp.clone())
-        {
+            .or_else(|| {
+                self.latest_limits
+                    .as_ref()
+                    .map(|limits| limits.timestamp.clone())
+            }) {
             Some(timestamp) => timestamp,
             None => return ParsedSessionContents::NoUsageOrLimits,
         };
@@ -771,7 +765,6 @@ impl CodexSessionParser {
             timestamp,
             input_tokens: self.input_tokens,
             output_tokens: self.output_tokens,
-            cached_input_tokens: self.cached_input_tokens,
             context_window: self.context_window,
             has_token_usage: self.has_token_usage,
             limits: self.latest_limits,
@@ -843,6 +836,31 @@ mod tests {
     use crate::models::AppConfig;
 
     #[test]
+    fn premium_snapshot_does_not_override_standard_codex_quota() {
+        let contents = concat!(
+            r#"{"timestamp":"2026-10-14T00:00:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":17}}}}"#,
+            "\n",
+            r#"{"timestamp":"2026-10-14T00:01:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"premium","primary":{"used_percent":80}}}}"#,
+        );
+        let parsed = parse_codex_session_contents(contents).expect("session quota");
+        let limits = parsed.limits.expect("standard quota");
+        assert_eq!(limits.primary.expect("five hour window").used_percent, 17.0);
+    }
+
+    #[test]
+    fn oversized_record_does_not_hide_following_usage() {
+        let mut contents = vec![b'x'; MAX_RECORD_BYTES as usize + 1];
+        contents.push(b'\n');
+        contents.extend_from_slice(token_session_line(123).as_bytes());
+        contents.push(b'\n');
+        let ParsedSessionContents::Parsed(parsed) = parse_codex_session_reader(&contents[..])
+        else {
+            panic!("expected session after oversized record");
+        };
+        assert_eq!(parsed.input_tokens, 123);
+    }
+
+    #[test]
     fn invalid_utf8_record_does_not_discard_valid_usage() {
         let mut contents = b"\xff\n".to_vec();
         contents.extend_from_slice(br#"{"timestamp":"2026-10-14T00:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":123}}}}
@@ -860,7 +878,6 @@ mod tests {
         let parsed = parse_codex_session_contents(payload).expect("usage");
         assert_eq!(parsed.input_tokens, 40000);
         assert_eq!(parsed.output_tokens, 1000);
-        assert_eq!(parsed.cached_input_tokens, 30000);
     }
 
     #[test]
@@ -964,7 +981,6 @@ mod tests {
                 timestamp: "2026-02-18T00:00:00Z".to_string(),
                 input_tokens: 0,
                 output_tokens: 0,
-                cached_input_tokens: 0,
                 context_window: 0,
                 has_token_usage: false,
                 limits: Some(CodexRateLimits {
@@ -992,7 +1008,6 @@ mod tests {
                 timestamp: "2026-02-17T23:59:59Z".to_string(),
                 input_tokens: 0,
                 output_tokens: 0,
-                cached_input_tokens: 0,
                 context_window: 0,
                 has_token_usage: false,
                 limits: Some(CodexRateLimits {
@@ -1142,7 +1157,7 @@ mod tests {
 
     #[test]
     fn disabling_import_clears_cached_sessions_and_limits() {
-        let mut cache = CodexImportCache::with_test_context(100, 20, 10, 200);
+        let mut cache = CodexImportCache::with_test_context(100, 10, 200);
         cache.latest_limits = Some(CodexRateLimits {
             timestamp: "2026-08-19T00:00:00Z".into(),
             primary: Some(CodexRateLimit {

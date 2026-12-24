@@ -1495,13 +1495,11 @@ mod tests {
 
     fn sample_app() -> App {
         let mut claude_cache = ClaudeImportDiagnostics::default();
-        claude_cache.five_hour_pct = 48.0;
-        claude_cache.seven_day_pct = 8.0;
         claude_cache.limits = Some(limits(48.0, 8.0));
         claude_cache.fetch_error = None;
 
         // Cached input occupies context too: input + output = 65016.
-        let mut codex_cache = CodexImportCache::with_test_context(57799, 32656, 7217, 258400);
+        let mut codex_cache = CodexImportCache::with_test_context(57799, 7217, 258400);
         codex_cache.latest_limits = Some(limits(5.0, 32.0));
 
         App::with_test_state(AppConfig::default(), codex_cache, claude_cache)
@@ -1783,7 +1781,7 @@ mod tests {
                 );
             } else if name == "critical" {
                 app.claude_cache.limits = Some(limits(100.0, 75.0));
-                app.codex_cache = CodexImportCache::with_test_context(250000, 0, 5000, 258400);
+                app.codex_cache = CodexImportCache::with_test_context(250000, 5000, 258400);
                 app.codex_cache.latest_limits = Some(limits(91.0, 80.0));
             }
             app.show_help = name == "help";

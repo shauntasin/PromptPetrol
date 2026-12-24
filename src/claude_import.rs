@@ -1,3 +1,5 @@
+use std::io::Read;
+use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
 use color_eyre::eyre::{Result, eyre};
@@ -7,36 +9,32 @@ use serde::Deserialize;
 use crate::codex_import::{CodexRateLimit, CodexRateLimits};
 use crate::models::AppConfig;
 
-const KEYCHAIN_LOOKUP_INTERVAL: Duration = Duration::from_secs(30);
+const CREDENTIAL_LOOKUP_INTERVAL: Duration = Duration::from_secs(30);
 
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct ClaudeOAuthUsage {
-    pub(crate) five_hour: ClaudeUsageWindow,
-    pub(crate) seven_day: ClaudeUsageWindow,
+#[derive(Deserialize)]
+struct ClaudeOAuthUsage {
+    five_hour: Option<ClaudeUsageWindow>,
+    seven_day: Option<ClaudeUsageWindow>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct ClaudeUsageWindow {
+#[derive(Deserialize)]
+struct ClaudeUsageWindow {
     // The OAuth usage endpoint reports `utilization` (already a percent, e.g.
     // 42.0) and `resets_at`. Other fields are ignored by serde.
-    pub(crate) resets_at: Option<String>,
-    pub(crate) utilization: f64,
+    resets_at: Option<String>,
+    utilization: f64,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ClaudeImportDiagnostics {
     client: Option<Client>,
     resolved_token: Option<String>,
     configured_token: Option<String>,
     token_lookup_at: Option<Instant>,
-    pub(crate) last_fetch_at: Option<SystemTime>,
     pub(crate) last_attempt_at: Option<SystemTime>,
     pub(crate) last_success_at: Option<SystemTime>,
     pub(crate) last_duration: Option<Duration>,
-    pub(crate) consecutive_failures: u32,
     pub(crate) fetch_error: Option<String>,
-    pub(crate) five_hour_pct: f64,
-    pub(crate) seven_day_pct: f64,
     pub(crate) limits: Option<CodexRateLimits>,
 }
 
@@ -48,13 +46,9 @@ fn build_client() -> Result<Client> {
         .build()?)
 }
 
-fn fetch_claude_usage(
-    client: &Client,
-    url: &str,
-    oauth_token: &str,
-) -> Result<Option<ClaudeOAuthUsage>> {
+fn fetch_claude_usage(client: &Client, oauth_token: &str) -> Result<Option<ClaudeOAuthUsage>> {
     let response = client
-        .get(url)
+        .get("https://api.anthropic.com/api/oauth/usage")
         .bearer_auth(oauth_token)
         .header("anthropic-beta", "oauth-2025-04-20")
         .header("User-Agent", "claude-code/0.1")
@@ -68,13 +62,14 @@ fn fetch_claude_usage(
     if !response.status().is_success() {
         return Err(eyre!("unexpected HTTP status: {}", response.status()));
     }
-    let usage: ClaudeOAuthUsage = response.json()?;
+    let usage: ClaudeOAuthUsage = serde_json::from_reader(response.take(1024 * 1024))?;
     validate_usage(&usage)?;
     Ok(Some(usage))
 }
 
 fn validate_usage(usage: &ClaudeOAuthUsage) -> Result<()> {
-    for value in [usage.five_hour.utilization, usage.seven_day.utilization] {
+    for window in [&usage.five_hour, &usage.seven_day].into_iter().flatten() {
+        let value = window.utilization;
         if !value.is_finite() || value < 0.0 {
             return Err(eyre!("API returned invalid utilization"));
         }
@@ -104,15 +99,17 @@ pub(crate) fn merge_claude_usage(config: &AppConfig, diagnostics: &mut ClaudeImp
         diagnostics.configured_token = configured_token.clone();
         diagnostics.resolved_token = None;
         diagnostics.token_lookup_at = None;
+        diagnostics.limits = None;
+        diagnostics.last_success_at = None;
     }
 
-    let token = configured_token.or_else(|| resolve_keychain_token(diagnostics));
+    let token = configured_token.or_else(|| resolve_local_token(diagnostics));
 
     let Some(oauth_token) = token else {
         record_failure(
             diagnostics,
             started,
-            "No OAuth token (set claude_oauth_token in config)",
+            "No OAuth token (sign in to Claude Code)",
         );
         return;
     };
@@ -138,23 +135,15 @@ pub(crate) fn merge_claude_usage(config: &AppConfig, diagnostics: &mut ClaudeImp
         },
     };
 
-    match fetch_claude_usage(
-        &client,
-        "https://api.anthropic.com/api/oauth/usage",
-        &oauth_token,
-    ) {
+    match fetch_claude_usage(&client, &oauth_token) {
         Ok(Some(usage)) => {
-            diagnostics.last_fetch_at = Some(SystemTime::now());
-            diagnostics.last_success_at = diagnostics.last_fetch_at;
+            diagnostics.last_success_at = Some(SystemTime::now());
             diagnostics.last_duration = Some(started.elapsed());
-            diagnostics.consecutive_failures = 0;
             diagnostics.fetch_error = None;
-            diagnostics.five_hour_pct = usage.five_hour.utilization;
-            diagnostics.seven_day_pct = usage.seven_day.utilization;
             diagnostics.limits = Some(CodexRateLimits {
                 timestamp: chrono::Utc::now().to_rfc3339(),
-                primary: Some(window(&usage.five_hour)),
-                secondary: Some(window(&usage.seven_day)),
+                primary: usage.five_hour.as_ref().map(window),
+                secondary: usage.seven_day.as_ref().map(window),
             });
         }
         Ok(None) => {
@@ -168,10 +157,10 @@ pub(crate) fn merge_claude_usage(config: &AppConfig, diagnostics: &mut ClaudeImp
     }
 }
 
-fn resolve_keychain_token(diagnostics: &mut ClaudeImportDiagnostics) -> Option<String> {
+fn resolve_local_token(diagnostics: &mut ClaudeImportDiagnostics) -> Option<String> {
     if diagnostics
         .token_lookup_at
-        .is_some_and(|last| last.elapsed() < KEYCHAIN_LOOKUP_INTERVAL)
+        .is_some_and(|last| last.elapsed() < CREDENTIAL_LOOKUP_INTERVAL)
     {
         return diagnostics.resolved_token.clone();
     }
@@ -184,12 +173,60 @@ fn resolve_keychain_token(diagnostics: &mut ClaudeImportDiagnostics) -> Option<S
 fn record_failure(diagnostics: &mut ClaudeImportDiagnostics, started: Instant, error: &str) {
     diagnostics.fetch_error = Some(error.to_owned());
     diagnostics.last_duration = Some(started.elapsed());
-    diagnostics.consecutive_failures = diagnostics.consecutive_failures.saturating_add(1);
+}
+
+fn detect_claude_token() -> Option<String> {
+    let path = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".claude")))?
+        .join(".credentials.json");
+    let file_token = crate::models::open_regular_file(&path)
+        .ok()
+        .and_then(|file| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+
+                if file.metadata().ok()?.permissions().mode() & 0o077 != 0 {
+                    return None;
+                }
+            }
+            read_claude_token(file.take(64 * 1024))
+        });
+    file_token.or_else(detect_keychain_token)
+}
+
+fn read_claude_token(reader: impl Read) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Credentials {
+        #[serde(rename = "claudeAiOauth")]
+        oauth: OAuth,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct OAuth {
+        access_token: String,
+        expires_at: Option<i64>,
+    }
+
+    let oauth = serde_json::from_reader::<_, Credentials>(reader)
+        .ok()?
+        .oauth;
+    if oauth
+        .expires_at
+        .is_some_and(|expiry| expiry <= chrono::Utc::now().timestamp_millis())
+        || !oauth.access_token.starts_with("sk-ant-oat")
+    {
+        return None;
+    }
+    Some(oauth.access_token)
 }
 
 #[cfg(target_os = "macos")]
-fn detect_claude_token() -> Option<String> {
-    let output = std::process::Command::new("security")
+fn detect_keychain_token() -> Option<String> {
+    let output = std::process::Command::new("/usr/bin/security")
         .args([
             "find-generic-password",
             "-s",
@@ -198,23 +235,14 @@ fn detect_claude_token() -> Option<String> {
         ])
         .output()
         .ok()?;
-
     if !output.status.success() {
         return None;
     }
-
-    let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let token = json.get("claudeAiOauth")?.get("accessToken")?.as_str()?;
-    let token = token.to_string();
-    if token.starts_with("sk-ant-oat") {
-        return Some(token);
-    }
-    None
+    read_claude_token(output.stdout.as_slice())
 }
 
 #[cfg(not(target_os = "macos"))]
-fn detect_claude_token() -> Option<String> {
+fn detect_keychain_token() -> Option<String> {
     None
 }
 
@@ -229,12 +257,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reads_valid_credentials_and_rejects_expired_tokens() {
+        let valid =
+            br#"{"claudeAiOauth":{"accessToken":"sk-ant-oat-test","expiresAt":4102444800000}}"#;
+        let expired = br#"{"claudeAiOauth":{"accessToken":"sk-ant-oat-test","expiresAt":1}}"#;
+        assert!(read_claude_token(valid.as_slice()).is_some());
+        assert!(read_claude_token(expired.as_slice()).is_none());
+    }
+
+    #[test]
+    fn a_null_window_preserves_the_other_usage_window() {
+        let usage: ClaudeOAuthUsage =
+            serde_json::from_str(r#"{"five_hour":null,"seven_day":{"utilization":42}}"#)
+                .expect("parse usage");
+        validate_usage(&usage).expect("valid usage");
+        assert!(usage.five_hour.is_none());
+        assert_eq!(usage.seven_day.expect("weekly window").utilization, 42.0);
+    }
+
+    #[test]
     fn disabled_import_clears_stale_claude_data() {
         let mut config = AppConfig::default();
         config.claude_import.enabled = false;
         let mut diagnostics = ClaudeImportDiagnostics {
-            five_hour_pct: 50.0,
-            seven_day_pct: 25.0,
             limits: Some(CodexRateLimits {
                 timestamp: "2026-08-19T00:00:00Z".into(),
                 primary: Some(CodexRateLimit {
@@ -250,8 +295,6 @@ mod tests {
 
         assert_eq!(diagnostics.fetch_error.as_deref(), Some("Disabled"));
         assert!(diagnostics.limits.is_none());
-        assert_eq!(diagnostics.five_hour_pct, 0.0);
-        assert_eq!(diagnostics.seven_day_pct, 0.0);
     }
 
     #[test]
