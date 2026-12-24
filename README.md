@@ -49,7 +49,7 @@ The result is glanceable enough for a second monitor, informative enough for deb
 - Local Codex five-hour and weekly rate limits from session logs.
 - Active Codex context-window usage with input, output, and available-capacity views.
 - Responsive layouts from full 120×40 dashboards to compact 120×20 and odometer-style views.
-- Ten palettes, including Carbon, Dracula, Nord, Gruvbox, Tokyo Night, Paper, Arctic, Solarized Light, and Transparent terminal-background mode.
+- Ten palettes: Carbon, Murphy, Dracula, Nord, Gruvbox, Tokyo Night, Paper, Arctic, Solarized Light, and Transparent terminal-background mode.
 - Animated dial lights and activity accents at 10 Hz without forcing data refreshes.
 
 ### Fast, careful ingestion
@@ -161,12 +161,21 @@ PROMPTPETROL_PREVIEW_DIR=/tmp/promptpetrol-previews \
 
 ## Roadmap and contributing
 
-Planning documents live in [`docs/ROADMAP.md`](docs/ROADMAP.md), [`docs/SCALING_PLAN.md`](docs/SCALING_PLAN.md), and [`TODO.md`](TODO.md). Contributions are welcome: keep changes local-first, preserve the separation between rendering and refresh, add tests for parser or layout behavior, and run the locked CI commands before opening a pull request.
+Ideas and bug reports are welcome in [GitHub Issues](https://github.com/shauntasin/PromptPetrol/issues). Contributions are welcome: keep changes local-first, preserve the separation between rendering and refresh, add tests for parser or layout behavior, and run the locked CI commands before opening a pull request.
 
 ## License
 
-PromptPetrol is licensed under the **GNU Affero General Public License v3.0
-only** (`AGPL-3.0-only`). See the official [license text](https://www.gnu.org/licenses/agpl-3.0.html).
+PromptPetrol is **source-available** under the
+[PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0)
+(`PolyForm-Noncommercial-1.0.0`). See [`LICENSE`](LICENSE) for the full terms.
 
-AGPLv3 is strong copyleft: modified versions, including versions offered over
-a network, must preserve the license and provide corresponding source to users.
+- **Free for noncommercial use:** personal use, hobby projects, study, research,
+  and use by charities, schools, and public institutions.
+- **Commercial use requires permission:** using PromptPetrol at or for a
+  business, or in anything with a commercial purpose, needs a separate
+  license from the author. Open a
+  [GitHub issue](https://github.com/shauntasin/PromptPetrol/issues) or contact
+  [@shauntasin](https://github.com/shauntasin) to ask.
+
+Versions released before this change were published under AGPL-3.0-only and
+remain available under those terms.
