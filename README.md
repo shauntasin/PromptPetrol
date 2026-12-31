@@ -46,7 +46,7 @@ The result is glanceable enough for a second monitor, informative enough for deb
 ### A cockpit built for real terminal work
 
 - Illuminated arc gauges for Claude five-hour and weekly utilization.
-- Local Codex five-hour and weekly rate limits from session logs.
+- Live Codex five-hour and weekly rate limits through the Codex CLI, with session logs as a fallback.
 - Active Codex context-window usage with input, output, and available-capacity views.
 - Responsive layouts from full 120×40 dashboards to compact 120×20 and odometer-style views.
 - Ten palettes: Carbon, Murphy, Dracula, Nord, Gruvbox, Tokyo Night, Paper, Arctic, Solarized Light, and Transparent terminal-background mode.
@@ -58,7 +58,7 @@ The result is glanceable enough for a second monitor, informative enough for deb
 - Incremental in-memory caching for unchanged Codex files.
 - Append-aware JSONL parsing that waits safely for partial trailing records.
 - Replacement and truncation detection with safe rebuilds.
-- Symlink-safe session discovery with idle backoff from 10 to 120 seconds.
+- Symlink-safe session discovery with idle backoff from 10 to 20 seconds.
 - Source freshness, attempt duration, and degraded-state diagnostics in the footer.
 
 ### Honest boundaries
@@ -131,7 +131,11 @@ The token is sent as a Bearer credential only to `https://api.anthropic.com/api/
 
 ### Codex
 
-PromptPetrol recursively reads `.jsonl` files from `~/.codex/sessions` by default. It honors `CODEX_HOME` and gives `codex_import.sessions_dir` precedence. It uses standard Codex quota snapshots for the rate-limit gauges and the latest usage-bearing session for context-window data, reparsing only files whose length or modification time changed.
+PromptPetrol recursively reads `.jsonl` files from `~/.codex/sessions` by default. It honors `CODEX_HOME` and gives `codex_import.sessions_dir` precedence. It uses the latest request in the newest usage-bearing session for context-window data, reparsing only files whose length or modification time changed.
+
+Rate limits come live from the installed Codex CLI: PromptPetrol runs `codex app-server` in the background and asks it for the account's current limits, at most every 10 seconds (or when you press `r`). The CLI handles sign-in and contacts OpenAI; PromptPetrol never reads your Codex credentials. Set `codex_import.live_limits` to `false` to use only local logs.
+
+When live data is unavailable, gauges fall back to the newest known snapshot, marked `not live`. A snapshot whose window has already reset is shown as unknown, because Codex may have been used on another device since. Percentages are always the share of the limit **used**.
 
 ## Release-minded Rust project
 
@@ -154,7 +158,7 @@ PROMPTPETROL_PREVIEW_DIR=/tmp/promptpetrol-previews \
 ## Troubleshooting
 
 - **No Codex gauges:** verify the sessions directory contains readable `.jsonl` files with `token_count` events.
-- **Stale Codex gauges:** press `r`; discovery may be in its idle backoff window.
+- **Codex gauges say `not live` or `last reading expired`:** check the footer for the reason. Make sure `codex` is on your `PATH` and signed in (`codex login`), then press `r`.
 - **No Claude gauges:** sign in to Claude Code. If you configured `claude_oauth_token` manually, confirm it is current.
 - **`CONFIG FAULT`:** validate the selected JSON file, then press `r`.
 - **`DEGRADED`:** read the source diagnostics in the footer and fix the reported path, credential, or network issue.

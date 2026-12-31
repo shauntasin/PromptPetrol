@@ -11,7 +11,9 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 use crate::app::App;
 use crate::claude_import::ClaudeImportDiagnostics;
-use crate::codex_import::{CodexImportCache, codex_session_snapshot};
+use crate::codex_import::{
+    CodexImportCache, CodexRateLimit, CodexRateLimits, codex_session_snapshot,
+};
 use crate::models::Theme;
 
 // Decorative motion uses monotonic time, independent of provider refreshes.
@@ -398,7 +400,7 @@ fn render_provider_bay(
     frame.render_widget(
         Paragraph::new(Line::styled(
             if online {
-                "●  USAGE AVAILABLE"
+                "●  READING AVAILABLE"
             } else {
                 "○  AWAITING DATA"
             },
@@ -438,7 +440,9 @@ fn render_primary_gauge(
     ])
     .split(area);
     frame.render_widget(
-        Paragraph::new(Line::styled("5H LIMIT", Style::default().fg(palette.muted)).centered()),
+        Paragraph::new(
+            Line::styled("5H LIMIT · USED", Style::default().fg(palette.muted)).centered(),
+        ),
         rows[0],
     );
     if tall {
@@ -478,7 +482,7 @@ fn render_primary_gauge(
     }
     frame.render_widget(
         Paragraph::new(vec![
-            Line::styled(metric_state(metric.percent), Style::default().fg(color)).centered(),
+            Line::styled(primary_state(metric.percent), Style::default().fg(color)).centered(),
             Line::styled(metric_note(metric), Style::default().fg(palette.muted)).centered(),
         ]),
         rows[2],
@@ -502,7 +506,7 @@ fn render_weekly_meter(
         .percent
         .map(|p| format!("{p:.0}%"))
         .unwrap_or_else(|| "--%".into());
-    let (left, gap, right) = fit_status_line("7D LIMIT", &value, inner.width as usize);
+    let (left, gap, right) = fit_status_line("7D LIMIT · USED", &value, inner.width as usize);
     let mut lines = vec![
         Line::from(vec![
             Span::styled(left, Style::default().fg(palette.muted)),
@@ -794,7 +798,7 @@ fn render_capacity_map(
                 ),
             ]),
             Line::styled(
-                "Latest session · input excludes cached tokens",
+                "Latest turn · input includes cached tokens",
                 Style::default().fg(palette.dim),
             ),
         ]),
@@ -826,6 +830,7 @@ fn system_status(app: &App, palette: Palette) -> (&'static str, Color) {
     } else if app.refresh_error.is_some() {
         ("REFRESH FAULT", palette.critical)
     } else if d.discovery_error.is_some()
+        || app.codex_cache.live.error.is_some()
         || d.parse_error_files > 0
         || d.unreadable_files > 0
         || (app.config.claude_import.enabled && app.claude_cache.fetch_error.is_some())
@@ -847,8 +852,10 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App, palette: Palette)
         Constraint::Length(1),
     ])
     .split(area);
-    let errors =
-        d.parse_error_files + d.unreadable_files + usize::from(d.discovery_error.is_some());
+    let errors = d.parse_error_files
+        + d.unreadable_files
+        + usize::from(d.discovery_error.is_some())
+        + usize::from(app.codex_cache.live.error.is_some());
     let status = format!(
         "  Codex {} files · age {} · {}ms   /   Claude age {} · {}ms   /   {} issues",
         d.active_files,
@@ -882,7 +889,8 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App, palette: Palette)
     if area.height >= 4 {
         frame.render_widget(
             Paragraph::new(format!(
-                "  Discovery {}s  ·  {} refreshed  ·  {} without usage",
+                "  Codex limits {}  ·  Discovery {}s  ·  {} refreshed  ·  {} without usage",
+                codex_live_label(&app.codex_cache),
                 d.discovery_interval.as_secs(),
                 d.refreshed_files,
                 d.no_usage_or_limits_files
@@ -892,6 +900,15 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &App, palette: Palette)
         );
     }
     render_controls(frame, rows[2], palette);
+}
+
+fn codex_live_label(codex: &CodexImportCache) -> String {
+    let live = &codex.live;
+    match (&live.error, live.last_success_at) {
+        (Some(error), _) => format!("not live: {}", truncate(error, 48)),
+        (None, Some(_)) => format!("live {} ago", source_age(live.last_success_at, None)),
+        (None, None) => "from logs".into(),
+    }
 }
 
 fn render_controls(frame: &mut Frame<'_>, area: Rect, palette: Palette) {
@@ -922,6 +939,17 @@ fn render_controls(frame: &mut Frame<'_>, area: Rect, palette: Palette) {
         ));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn primary_state(percent: Option<f64>) -> String {
+    match percent {
+        Some(value) => format!(
+            "{} · {:.0}% left",
+            metric_state(percent),
+            (100.0 - value).max(0.0)
+        ),
+        None => metric_state(percent).into(),
+    }
 }
 
 fn metric_state(percent: Option<f64>) -> &'static str {
@@ -1003,29 +1031,24 @@ fn collect_metrics(
         },
     ];
 
-    let cx = codex.latest_limits.as_ref();
+    let (cx, live) = codex_reading(codex);
+    let now = unix_now();
+    let (primary_percent, primary_note) =
+        codex_window(cx.and_then(|l| l.primary.as_ref()), live, now);
+    let (weekly_percent, weekly_note) =
+        codex_window(cx.and_then(|l| l.secondary.as_ref()), live, now);
     let codex_metrics = [
         Metric {
             title: "CODEX · 5h",
             short: "CX 5h",
-            percent: cx.and_then(|l| l.primary.as_ref()).map(|l| l.used_percent),
-            note: reset_note(
-                cx.and_then(|l| l.primary.as_ref())
-                    .and_then(|l| l.resets_at),
-                String::new(),
-            ),
+            percent: primary_percent,
+            note: primary_note,
         },
         Metric {
             title: "CODEX · weekly",
             short: "CX wk",
-            percent: cx
-                .and_then(|l| l.secondary.as_ref())
-                .map(|l| l.used_percent),
-            note: reset_note(
-                cx.and_then(|l| l.secondary.as_ref())
-                    .and_then(|l| l.resets_at),
-                String::new(),
-            ),
+            percent: weekly_percent,
+            note: weekly_note,
         },
     ];
 
@@ -1034,21 +1057,16 @@ fn collect_metrics(
 
 fn collect_context(codex: &CodexImportCache) -> Option<Context> {
     let snap = codex_session_snapshot(codex)?;
-    // Codex reports `input_tokens` cumulatively including cached (prefix) input,
-    // so only the fresh (non-cached) input plus output counts against the
-    // context window: fresh = input − cached + output.
-    let fresh_tokens = snap
-        .latest_input
-        .saturating_sub(snap.latest_cached)
-        .saturating_add(snap.latest_output);
+    // Cached input still occupies the window, so it counts.
+    let used_tokens = snap.latest_input.saturating_add(snap.latest_output);
     let window = snap.latest_context_window;
     if window == 0 {
         return None;
     }
     Some(Context {
-        percent: fresh_tokens as f64 / window as f64 * 100.0,
-        detail: format!("{}K / {}K", fresh_tokens / 1000, window / 1000),
-        used_tokens: fresh_tokens,
+        percent: used_tokens as f64 / window as f64 * 100.0,
+        detail: format!("{}K / {}K", used_tokens / 1000, window / 1000),
+        used_tokens,
         total_tokens: window,
         input_tokens: snap.latest_input,
         output_tokens: snap.latest_output,
@@ -1063,6 +1081,51 @@ fn claude_fallback(claude: &ClaudeImportDiagnostics) -> String {
         Some(_) => "fetch error".into(),
         None => String::new(),
     }
+}
+
+/// Picks the Codex reading to show and whether it is current. A live reading
+/// wins outright; after a live failure the newest known snapshot is used.
+fn codex_reading(codex: &CodexImportCache) -> (Option<&CodexRateLimits>, bool) {
+    let live = codex.live.limits.as_ref();
+    if live.is_some() && codex.live.error.is_none() {
+        return (live, true);
+    }
+    let time =
+        |limits: &&CodexRateLimits| chrono::DateTime::parse_from_rfc3339(&limits.timestamp).ok();
+    let newest = live
+        .into_iter()
+        .chain(&codex.latest_limits)
+        .max_by_key(time);
+    (newest, false)
+}
+
+/// An old snapshot can outlive the window it describes. Past its reset the
+/// usage is unknown, not zero: Codex may have been used on another device.
+/// Evaluated at render time because windows expire without any file changing.
+fn codex_window(limit: Option<&CodexRateLimit>, live: bool, now: u64) -> (Option<f64>, String) {
+    let Some(limit) = limit else {
+        return (None, String::new());
+    };
+    let reset = reset_note(limit.resets_at, String::new());
+    if live {
+        return (Some(limit.used_percent), reset);
+    }
+    if limit.resets_at.is_some_and(|target| target <= now) {
+        return (None, "last reading expired".into());
+    }
+    let note = if reset.is_empty() {
+        "not live".into()
+    } else {
+        format!("{reset} · not live")
+    };
+    (Some(limit.used_percent), note)
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn reset_note(resets_at: Option<u64>, fallback: String) -> String {
@@ -1388,10 +1451,7 @@ fn format_reset(resets_at: Option<u64>) -> String {
     let Some(target) = resets_at else {
         return "—".into();
     };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now = unix_now();
     if target <= now {
         return "now".into();
     }
@@ -1476,7 +1536,6 @@ fn draw_help_overlay(frame: &mut Frame<'_>, palette: Palette) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codex_import::{CodexRateLimit, CodexRateLimits};
     use crate::models::AppConfig;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -1530,6 +1589,48 @@ mod tests {
                     .collect::<String>()
             })
             .collect()
+    }
+
+    #[test]
+    fn live_codex_limits_override_logged_ones() {
+        let mut codex = CodexImportCache::default();
+        codex.latest_limits = Some(limits(14.0, 2.0));
+        codex.live.limits = Some(limits(100.0, 31.0));
+
+        let (_, metrics) = collect_metrics(&ClaudeImportDiagnostics::default(), &codex);
+        assert_eq!(metrics[0].percent, Some(100.0));
+        assert_eq!(metrics[1].percent, Some(31.0));
+        assert!(!metrics[0].note.contains("not live"));
+    }
+
+    #[test]
+    fn failed_live_fetch_uses_the_newest_snapshot_and_says_so() {
+        let mut codex = CodexImportCache::default();
+        let mut logged = limits(14.0, 2.0);
+        logged.timestamp = "2026-12-24T12:00:00Z".into();
+        let mut live = limits(60.0, 31.0);
+        live.timestamp = "2026-12-31T12:00:00+00:00".into();
+        codex.latest_limits = Some(logged);
+        codex.live.limits = Some(live);
+        codex.live.error = Some("offline".into());
+
+        let (_, metrics) = collect_metrics(&ClaudeImportDiagnostics::default(), &codex);
+        assert_eq!(metrics[0].percent, Some(60.0));
+        assert!(metrics[0].note.contains("not live"));
+    }
+
+    #[test]
+    fn expired_offline_windows_are_unknown_rather_than_zero() {
+        let mut limit = CodexRateLimit {
+            used_percent: 14.0,
+            resets_at: Some(1_000),
+        };
+        assert_eq!(codex_window(Some(&limit), false, 999).0, Some(14.0));
+        assert_eq!(codex_window(Some(&limit), false, 1_000).0, None);
+        assert_eq!(codex_window(Some(&limit), true, 1_000).0, Some(14.0));
+        limit.resets_at = None;
+        assert_eq!(codex_window(Some(&limit), false, 1_000).0, Some(14.0));
+        assert_eq!(codex_window(None, true, 1_000).0, None);
     }
 
     #[test]

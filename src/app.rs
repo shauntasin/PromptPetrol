@@ -11,6 +11,7 @@ use ratatui::DefaultTerminal;
 
 use crate::claude_import::{ClaudeImportDiagnostics, merge_claude_usage};
 use crate::codex_import::{CodexImportCache, merge_codex_usage};
+use crate::codex_live::CodexLiveClient;
 use crate::models::{AppConfig, Theme, default_config_file, load_or_bootstrap_config};
 use crate::ui::draw;
 
@@ -35,6 +36,7 @@ pub(crate) struct App {
     reload_pending: bool,
     force_discovery_pending: bool,
     codex_source: Arc<Mutex<CodexImportCache>>,
+    codex_live: Arc<Mutex<CodexLiveClient>>,
 }
 
 struct RefreshResult {
@@ -59,6 +61,7 @@ impl App {
             reload_pending: false,
             force_discovery_pending: false,
             codex_source: Arc::new(Mutex::new(CodexImportCache::default())),
+            codex_live: Arc::default(),
         };
         app.request_refresh(false);
         Ok(app)
@@ -78,6 +81,7 @@ impl App {
         let config_file = self.config_file.clone();
         let mut config = self.config.clone();
         let codex_source = Arc::clone(&self.codex_source);
+        let codex_live = Arc::clone(&self.codex_live);
         let mut claude_cache = self.claude_cache.clone();
         let (tx, rx) = mpsc::channel();
 
@@ -91,7 +95,7 @@ impl App {
                     }
                     Err(error) => Some(format!("{error:#}")),
                 };
-                let codex_cache = {
+                let mut codex_cache = {
                     let mut source = codex_source
                         .lock()
                         .expect("Codex source worker mutex was poisoned");
@@ -101,7 +105,14 @@ impl App {
                     merge_codex_usage(&config, &mut source);
                     source.ui_snapshot()
                 };
-                merge_claude_usage(&config, &mut claude_cache);
+                // Independent network calls: one slow provider must not delay the other.
+                thread::scope(|scope| {
+                    scope.spawn(|| merge_claude_usage(&config, &mut claude_cache));
+                    codex_cache.live = codex_live
+                        .lock()
+                        .expect("Codex live client mutex was poisoned")
+                        .refresh(&config, force_discovery);
+                });
                 let _ = tx.send(RefreshResult {
                     config,
                     config_error,
@@ -179,6 +190,7 @@ impl App {
             reload_pending: false,
             force_discovery_pending: false,
             codex_source,
+            codex_live: Arc::default(),
         }
     }
 
@@ -283,6 +295,7 @@ mod tests {
             reload_pending: false,
             force_discovery_pending: false,
             codex_source: Arc::new(Mutex::new(CodexImportCache::default())),
+            codex_live: Arc::default(),
         };
         app.reload_config();
         assert!(!app.config.codex_import.enabled);
@@ -316,6 +329,7 @@ mod tests {
             reload_pending: false,
             force_discovery_pending: false,
             codex_source: Arc::new(Mutex::new(CodexImportCache::default())),
+            codex_live: Arc::default(),
         };
         app.config.codex_import.enabled = false;
         fs::write(&app.config_file, "not json").expect("write invalid config");
@@ -342,7 +356,7 @@ mod tests {
 
         fs::write(
             &app.config_file,
-            r#"{"codex_import":{"enabled":true,"sessions_dir":"/missing"},"claude_import":{"enabled":false}}"#,
+            r#"{"codex_import":{"enabled":true,"live_limits":false,"sessions_dir":"/missing"},"claude_import":{"enabled":false}}"#,
         )
         .expect("update config");
         app.request_reload();
