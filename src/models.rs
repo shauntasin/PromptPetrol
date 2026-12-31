@@ -77,6 +77,9 @@ pub(crate) struct CodexImportConfig {
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) sessions_dir: Option<String>,
+    /// Ask the installed Codex CLI for current limits instead of relying on logs.
+    #[serde(default = "default_true")]
+    pub(crate) live_limits: bool,
 }
 
 impl Default for CodexImportConfig {
@@ -84,6 +87,7 @@ impl Default for CodexImportConfig {
         Self {
             enabled: true,
             sessions_dir: None,
+            live_limits: true,
         }
     }
 }
