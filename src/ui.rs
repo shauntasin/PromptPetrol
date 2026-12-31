@@ -1034,15 +1034,21 @@ fn collect_metrics(
 
 fn collect_context(codex: &CodexImportCache) -> Option<Context> {
     let snap = codex_session_snapshot(codex)?;
-    let tokens = snap.latest_input.saturating_add(snap.latest_output);
+    // Codex reports `input_tokens` cumulatively including cached (prefix) input,
+    // so only the fresh (non-cached) input plus output counts against the
+    // context window: fresh = input − cached + output.
+    let fresh_tokens = snap
+        .latest_input
+        .saturating_sub(snap.latest_cached)
+        .saturating_add(snap.latest_output);
     let window = snap.latest_context_window;
     if window == 0 {
         return None;
     }
     Some(Context {
-        percent: tokens as f64 / window as f64 * 100.0,
-        detail: format!("{}K / {}K", tokens / 1000, window / 1000),
-        used_tokens: tokens,
+        percent: fresh_tokens as f64 / window as f64 * 100.0,
+        detail: format!("{}K / {}K", fresh_tokens / 1000, window / 1000),
+        used_tokens: fresh_tokens,
         total_tokens: window,
         input_tokens: snap.latest_input,
         output_tokens: snap.latest_output,

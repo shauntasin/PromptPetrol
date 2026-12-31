@@ -27,6 +27,7 @@ struct CachedCodexSession {
     latest_event_timestamp: Option<String>,
     timestamp: String,
     input_tokens: u64,
+    cached_input_tokens: u64,
     output_tokens: u64,
     context_window: u64,
     has_token_usage: bool,
@@ -91,6 +92,7 @@ struct CodexSessionData {
     latest_event_timestamp: Option<String>,
     timestamp: String,
     input_tokens: u64,
+    cached_input_tokens: u64,
     output_tokens: u64,
     context_window: u64,
     has_token_usage: bool,
@@ -133,6 +135,8 @@ struct CodexTokenInfo {
 struct CodexTotalTokenUsage {
     #[serde(default)]
     input_tokens: u64,
+    #[serde(default)]
+    cached_input_tokens: u64,
     #[serde(default)]
     output_tokens: u64,
     #[serde(default)]
@@ -220,6 +224,7 @@ impl CodexImportCache {
         Self {
             latest_session: Some(CodexSessionSnapshot {
                 latest_input: input,
+                latest_cached: 0,
                 latest_output: output,
                 latest_context_window: window,
                 latest_timestamp: Some("2026-06-18T00:00:00Z".to_string()),
@@ -385,6 +390,7 @@ fn tune_discovery_interval(cache: &mut CodexImportCache, changes_detected: bool)
 #[derive(Debug, Clone)]
 pub(crate) struct CodexSessionSnapshot {
     pub(crate) latest_input: u64,
+    pub(crate) latest_cached: u64,
     pub(crate) latest_output: u64,
     pub(crate) latest_context_window: u64,
     #[cfg(test)]
@@ -515,6 +521,7 @@ fn parse_codex_session_file(
                     latest_event_timestamp: data.latest_event_timestamp,
                     timestamp: data.timestamp,
                     input_tokens: data.input_tokens,
+                    cached_input_tokens: data.cached_input_tokens,
                     output_tokens: data.output_tokens,
                     context_window: data.context_window,
                     has_token_usage: data.has_token_usage,
@@ -573,6 +580,7 @@ struct CodexSessionParser {
     session_timestamp: Option<String>,
     latest_event_timestamp: Option<String>,
     input_tokens: u64,
+    cached_input_tokens: u64,
     output_tokens: u64,
     context_window: u64,
     has_token_usage: bool,
@@ -587,6 +595,7 @@ impl CodexSessionParser {
             session_timestamp: cached.session_timestamp.clone(),
             latest_event_timestamp: cached.latest_event_timestamp.clone(),
             input_tokens: cached.input_tokens,
+            cached_input_tokens: cached.cached_input_tokens,
             output_tokens: cached.output_tokens,
             context_window: cached.context_window,
             has_token_usage: cached.has_token_usage,
@@ -728,6 +737,7 @@ impl CodexSessionParser {
                     .total_tokens
                     .map(|total| total.saturating_sub(usage.output_tokens))
                     .unwrap_or(usage.input_tokens);
+                self.cached_input_tokens = usage.cached_input_tokens;
                 self.has_token_usage = true;
                 if let Some(ts) = event_timestamp {
                     self.latest_event_timestamp = Some(ts.clone());
@@ -767,6 +777,7 @@ impl CodexSessionParser {
             latest_event_timestamp: self.latest_event_timestamp,
             timestamp,
             input_tokens: self.input_tokens,
+            cached_input_tokens: self.cached_input_tokens,
             output_tokens: self.output_tokens,
             context_window: self.context_window,
             has_token_usage: self.has_token_usage,
@@ -808,6 +819,7 @@ fn find_latest_session(
 
     Some(CodexSessionSnapshot {
         latest_input: latest.input_tokens,
+        latest_cached: latest.cached_input_tokens,
         latest_output: latest.output_tokens,
         latest_context_window: latest.context_window,
         #[cfg(test)]
@@ -1002,6 +1014,7 @@ mod tests {
                 latest_event_timestamp: Some("2026-02-18T00:00:00Z".to_string()),
                 timestamp: "2026-02-18T00:00:00Z".to_string(),
                 input_tokens: 0,
+                cached_input_tokens: 0,
                 output_tokens: 0,
                 context_window: 0,
                 has_token_usage: false,
@@ -1029,6 +1042,7 @@ mod tests {
                 latest_event_timestamp: Some("2026-02-17T23:59:59Z".to_string()),
                 timestamp: "2026-02-17T23:59:59Z".to_string(),
                 input_tokens: 0,
+                cached_input_tokens: 0,
                 output_tokens: 0,
                 context_window: 0,
                 has_token_usage: false,
@@ -1069,6 +1083,7 @@ mod tests {
         let parsed = parse_codex_session_contents(&payload).expect("expected parsed fixture");
         assert_eq!(parsed.timestamp, "2026-12-24T12:27:22.207Z");
         assert_eq!(parsed.input_tokens, 2752680);
+        assert_eq!(parsed.cached_input_tokens, 2400000);
         assert_eq!(parsed.output_tokens, 10832);
         assert_eq!(parsed.context_window, 475000);
         assert!(parsed.has_token_usage);
@@ -1076,6 +1091,24 @@ mod tests {
         assert_eq!(limits.timestamp, "2026-12-24T12:27:22.207Z");
         assert_eq!(limits.primary.expect("primary").used_percent, 14.0);
         assert_eq!(limits.secondary.expect("secondary").used_percent, 2.0);
+    }
+
+    #[test]
+    fn context_percent_subtracts_cached_input_tokens() {
+        // Context usage must use fresh tokens (input − cached + output), not the
+        // raw cumulative input, otherwise sessions with heavy prefix caching
+        // appear to exceed their context window.
+        let payload = r#"{"timestamp":"2026-12-24T12:27:22.207Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":2752680,"cached_input_tokens":2400000,"output_tokens":10832,"total_tokens":2763512},"last_token_usage":{"input_tokens":81785,"output_tokens":248},"model_context_window":475000}}}"#;
+        let parsed = parse_codex_session_contents(payload).expect("usage");
+        let fresh = parsed
+            .input_tokens
+            .saturating_sub(parsed.cached_input_tokens)
+            + parsed.output_tokens;
+        assert_eq!(fresh, 363512);
+        assert_eq!(parsed.context_window, 475000);
+        // 363,512 / 475,000 * 100 ≈ 76.5%
+        let percent = fresh as f64 / 475000.0 * 100.0;
+        assert!((percent - 76.5).abs() < 0.1);
     }
 
     #[test]
