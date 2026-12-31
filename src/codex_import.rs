@@ -714,12 +714,15 @@ impl CodexSessionParser {
 
         if let Some(info) = maybe_info {
             if let Some(usage) = info
-                .last_token_usage
+                .total_token_usage
                 .as_ref()
-                .or(info.total_token_usage.as_ref())
+                .or(info.last_token_usage.as_ref())
             {
-                // Cached input still occupies context. Compaction estimates can
-                // contain only total_tokens, with input/output both zero.
+                // `total_token_usage` is the running session sum and is what the
+                // context gauge should report. `last_token_usage` is only the
+                // per-turn delta, so it is a fallback when the session does not
+                // report a cumulative sum. Compaction estimates can contain only
+                // total_tokens, with input/output both zero.
                 self.output_tokens = usage.output_tokens;
                 self.input_tokens = usage
                     .total_tokens
@@ -873,11 +876,30 @@ mod tests {
     }
 
     #[test]
-    fn context_uses_latest_turn_including_cached_input() {
-        let payload = r#"{"timestamp":"2026-10-14T00:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":900000},"last_token_usage":{"input_tokens":40000,"cached_input_tokens":30000,"output_tokens":1000,"total_tokens":41000},"model_context_window":200000}}}"#;
+    fn context_uses_cumulative_session_totals_not_per_turn_delta() {
+        // `total_token_usage` is the running session sum; `last_token_usage` is
+        // the per-turn delta. The snapshot must report cumulative session usage
+        // so the context gauge reflects total tokens consumed in the session,
+        // not just the last turn.
+        let payload = r#"{"timestamp":"2026-10-14T00:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":900000,"output_tokens":210,"total_tokens":900210},"last_token_usage":{"input_tokens":40000,"cached_input_tokens":30000,"output_tokens":1000,"total_tokens":41000},"model_context_window":200000}}}"#;
+        let parsed = parse_codex_session_contents(payload).expect("usage");
+        assert_eq!(parsed.input_tokens, 900000);
+        assert_eq!(parsed.output_tokens, 210);
+        assert_eq!(parsed.context_window, 200000);
+        assert!(parsed.has_token_usage);
+    }
+
+    #[test]
+    fn falls_back_to_last_token_usage_when_session_sum_is_absent() {
+        // When a session only reports the per-turn delta (e.g. older builds or
+        // compaction markers without a cumulative sum), fall back to it rather
+        // than reporting zero usage.
+        let payload = r#"{"timestamp":"2026-10-14T00:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":40000,"output_tokens":1000,"total_tokens":41000},"model_context_window":200000}}}"#;
         let parsed = parse_codex_session_contents(payload).expect("usage");
         assert_eq!(parsed.input_tokens, 40000);
         assert_eq!(parsed.output_tokens, 1000);
+        assert_eq!(parsed.context_window, 200000);
+        assert!(parsed.has_token_usage);
     }
 
     #[test]
@@ -1036,6 +1058,24 @@ mod tests {
         let limits = parsed.limits.expect("expected limits");
         assert_eq!(limits.primary.expect("primary").used_percent, 5.0);
         assert_eq!(limits.secondary.expect("secondary").used_percent, 3.0);
+    }
+
+    #[test]
+    fn parses_realistic_codex_session_preferring_cumulative_totals() {
+        // Modeled on a real `~/.codex/sessions` rollout file. `total_token_usage`
+        // is the running session sum; `last_token_usage` is the per-turn delta.
+        // The parser must report the cumulative session totals, not the last turn.
+        let payload = fixture_contents("realistic_session.jsonl");
+        let parsed = parse_codex_session_contents(&payload).expect("expected parsed fixture");
+        assert_eq!(parsed.timestamp, "2026-12-24T12:27:22.207Z");
+        assert_eq!(parsed.input_tokens, 2752680);
+        assert_eq!(parsed.output_tokens, 10832);
+        assert_eq!(parsed.context_window, 475000);
+        assert!(parsed.has_token_usage);
+        let limits = parsed.limits.expect("expected limits");
+        assert_eq!(limits.timestamp, "2026-12-24T12:27:22.207Z");
+        assert_eq!(limits.primary.expect("primary").used_percent, 14.0);
+        assert_eq!(limits.secondary.expect("secondary").used_percent, 2.0);
     }
 
     #[test]
